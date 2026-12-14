@@ -259,7 +259,12 @@ function shouldUpdateRank_() {
  */
 function shouldUpdateComparisonChart_() {
   const INTERVAL_MS = 24 * 60 * 60 * 1000;
-  const last = Number(PropertiesService.getScriptProperties().getProperty('last_comparison_update') || '0');
+  const props = PropertiesService.getScriptProperties();
+  // 成功時刻だけでなく試行時刻も見る（時間切れで失敗し続けても毎時リトライしない）
+  const last = Math.max(
+    Number(props.getProperty('last_comparison_update') || '0'),
+    Number(props.getProperty('last_comparison_fallback_attempt') || '0'),
+  );
   if (Date.now() - last >= INTERVAL_MS) return true;
   console.log('比較グラフ: 前回更新から 24 時間未満のためスキップ');
   return false;

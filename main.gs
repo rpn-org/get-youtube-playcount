@@ -2,6 +2,12 @@
 // エントリーポイント
 // ==========================================
 
+// GAS の実行上限（6分）に収めるための時間予算（ms）。main() 開始からの経過時間で判定する。
+const MAIN_RECORD_BUDGET_MS   = 210 * 1000; // 動画の記録ループ：これを超えたら残りは次回に持ち越す
+const MAIN_OPTIONAL_BUDGET_MS = 240 * 1000; // 順位更新・比較グラフのフォールバック：これ以降は着手しない
+const MAIN_TABLE_BUDGET_MS    = 270 * 1000; // 比較テーブル更新：これ以降は着手しない
+const MAIN_RESUME_KEY         = 'main_resume_video_id'; // 持ち越した先頭の動画 ID
+
 /**
  * トリガーから呼び出すメイン処理（毎時）。
  * 再生数を取得・記録し、12時間ごとに updateChannelRanks_() を呼び出す。
@@ -16,41 +22,75 @@ function main() {
   const now = new Date();
   now.setMinutes(0, 0, 0);
 
+  const startedAt = Date.now();
+  const props     = PropertiesService.getScriptProperties();
+
   const videoIds      = collectVideoIds_();
   const watchOnlySet  = new Set(CONFIG.WATCH_ONLY_VIDEO_IDS);
-  const excludeSheets = new Set();
   console.log(`対象: ${videoIds.length} 本`);
 
   const videoDataMap = fetchAllVideoData_(videoIds);
 
+  // 推移のみの動画のシート名は API 取得済みのタイトルから解決する
+  // （時間切れで未処理になった動画も比較シートから除外するため）
+  const excludeSheets = new Set();
+  videoIds.forEach(id => {
+    const item = videoDataMap[id];
+    if (item && watchOnlySet.has(id)) excludeSheets.add(buildSheetName_(item.snippet.title, id));
+  });
+
   // 動画メタ情報（channelId等）を保存（updateChannelRanks_() で再利用）
   saveVideoMetadataToProps_(videoDataMap);
 
-  // 12時間ごとに順位を更新する
-  if (shouldUpdateRank_()) {
+  // 前回時間切れで中断した場合は、未処理だった動画から再開する
+  const resumeId = props.getProperty(MAIN_RESUME_KEY);
+  const resumeAt = resumeId ? videoIds.indexOf(resumeId) : -1;
+  const order    = resumeAt > 0
+    ? [...videoIds.slice(resumeAt), ...videoIds.slice(0, resumeAt)]
+    : videoIds;
+
+  let deferredId = null;
+  for (let index = 0; index < order.length; index++) {
+    if (Date.now() - startedAt > MAIN_RECORD_BUDGET_MS) {
+      deferredId = order[index];
+      console.warn(`時間予算超過のため残り ${order.length - index} 本を次回に持ち越します（再開: ${deferredId}）`);
+      break;
+    }
+    processVideo_(ss, order[index], index, order.length, now, videoDataMap[order[index]] ?? null);
+  }
+  if (deferredId) props.setProperty(MAIN_RESUME_KEY, deferredId);
+  else            props.deleteProperty(MAIN_RESUME_KEY);
+  SpreadsheetApp.flush();
+
+  // 記録が済んだ時点で取得時刻を残す（以降は付随処理）
+  setSetting_(ss, 'last_fetched_at', new Date().toISOString());
+
+  // 12時間ごとに順位を更新する（記録を優先するため動画ループの後に実行。時間が足りなければ次回）
+  if (Date.now() - startedAt < MAIN_OPTIONAL_BUDGET_MS && shouldUpdateRank_()) {
     updateChannelRanks_(ss, now);
   }
 
-  videoIds.forEach((id, index) => {
-    const sheetName = processVideo_(ss, id, index, videoIds.length, now, videoDataMap[id] ?? null);
-    if (sheetName && watchOnlySet.has(id)) excludeSheets.add(sheetName);
-    SpreadsheetApp.flush();
-  });
-
   // 比較シートのテーブルを更新（チャートは updateAllCharts() で別途更新）
-  updateComparisonTableOnly_(ss, excludeSheets);
+  if (Date.now() - startedAt < MAIN_TABLE_BUDGET_MS) {
+    updateComparisonTableOnly_(ss, excludeSheets);
+  } else {
+    console.warn('時間予算超過のため比較シートのテーブル更新をスキップします。');
+  }
 
   // updateAllCharts() トリガーが無効化された場合のフォールバック（24時間ごと）
-  // 比較グラフのヘルパーシートとチャートを再構築して陳腐化を防ぐ
-  if (shouldUpdateComparisonChart_()) {
+  // 比較グラフのヘルパーシートとチャートを再構築して陳腐化を防ぐ。
+  // 重い処理のため、時間に余裕がある場合のみ実行し、試行時刻を先に記録して
+  // 失敗しても毎時リトライしない（24時間に1回まで）。
+  if (Date.now() - startedAt < MAIN_OPTIONAL_BUDGET_MS && shouldUpdateComparisonChart_()) {
+    props.setProperty('last_comparison_fallback_attempt', String(Date.now()));
     console.log('比較グラフのフォールバック更新を開始します...');
     updateComparisonSheet_(ss, excludeSheets);
     console.log('比較グラフのフォールバック更新完了。');
   }
 
+  // シート並び順は変更があるときだけ動かす（updateAllCharts() でも実行される）
   sortVideoSheetsByPublishDate_(ss);
-  setSetting_(ss, 'last_fetched_at', new Date().toISOString());
-  console.log('データ更新完了。');
+  console.log(`データ更新完了。(${Math.round((Date.now() - startedAt) / 1000)} 秒)`);
 }
 
 /**
