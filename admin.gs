@@ -111,17 +111,32 @@ function sortVideoSheetsByPublishDate_(ss) {
   const preserved   = CONFIG.PRESERVE_SHEET_NAMES.map(name => sheetMap.get(name)).filter(Boolean);
   const videoSheets = sheets.filter(s => !CONFIG.PRESERVE_SHEET_NAMES.includes(s.getName()) && !s.getName().startsWith('_'));
 
+  // A2（投稿日時）は比較関数内ではなく1シート1回だけ読む（N log N 回のサーバー往復を避ける）
+  const pubMs = new Map(videoSheets.map(s => {
+    const v = s.getRange('A2').getValue();
+    return [s.getSheetId(), v instanceof Date ? v.getTime() : null];
+  }));
   videoSheets.sort((a, b) => {
-    const dateA = a.getRange('A2').getValue();
-    const dateB = b.getRange('A2').getValue();
-    if (!(dateA instanceof Date)) return 1;
-    if (!(dateB instanceof Date)) return -1;
-    return dateA.getTime() - dateB.getTime();
+    const dateA = pubMs.get(a.getSheetId());
+    const dateB = pubMs.get(b.getSheetId());
+    if (dateA === null) return 1;
+    if (dateB === null) return -1;
+    return dateA - dateB;
   });
 
-  [...preserved, ...videoSheets].forEach((sheet, index) => {
+  // すでに目的の並びなら何もしない。setActiveSheet/moveActiveSheet は1回ごとに
+  // サーバー往復が発生するため、全シートへ毎回呼ぶと実行時間を大きく消費する。
+  // 現在の並びをローカルで追跡し、位置が合っていないシートだけ移動する
+  // （最終的な並びは従来の「全シートを順に先頭から配置」と同じ）。
+  const desired = [...preserved, ...videoSheets];
+  const current = sheets.map(s => s.getSheetId());
+  desired.forEach((sheet, index) => {
+    const id = sheet.getSheetId();
+    if (current[index] === id) return;
     ss.setActiveSheet(sheet);
     ss.moveActiveSheet(index + 1);
+    current.splice(current.indexOf(id), 1);
+    current.splice(index, 0, id);
   });
 }
 

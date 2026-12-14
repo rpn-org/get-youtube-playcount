@@ -106,6 +106,15 @@ function aggregateVideoData_(videoSheets) {
   const elapsedMaps    = {}; // { sheetName: Map<elapsedHours, viewCount> }
   const allTimestamps  = new Set();
 
+  // 全動画で同じ時刻が大量に重複するため、formatDate の結果をミリ秒単位でキャッシュする
+  const tsCache = new Map();
+  const cachedFormat = date => {
+    const ms = date.getTime();
+    let s = tsCache.get(ms);
+    if (s === undefined) { s = formatTimestamp_(date); tsCache.set(ms, s); }
+    return s;
+  };
+
   videoSheets.forEach(sh => {
     const name       = sh.getName();
     const pubDateVal = sh.getRange('A2').getValue();
@@ -114,7 +123,7 @@ function aggregateVideoData_(videoSheets) {
     const pubDate = new Date(pubDateVal);
     publishDateMap[name] = pubDate;
 
-    const pubTs = formatTimestamp_(pubDate);
+    const pubTs = cachedFormat(pubDate);
     allTimestamps.add(pubTs);
     setNestedValue_(dataMap, pubTs, name, 0);
 
@@ -127,7 +136,7 @@ function aggregateVideoData_(videoSheets) {
 
     sh.getRange(4, 1, lastRow - 3, 2).getValues().forEach(row => {
       if (!(row[0] instanceof Date)) return;
-      const ts = formatTimestamp_(row[0]);
+      const ts = cachedFormat(row[0]);
       allTimestamps.add(ts);
       setNestedValue_(dataMap, ts, name, row[1]);
 
@@ -182,6 +191,13 @@ function buildComparisonTable_(videoSheets, dataMap, publishDateMap, sortedTimes
   const now   = new Date();
   const nowMs = now.getTime();
   const rankMap = buildLatestRankMap_(ss ?? null);
+  // 文字列 → Date のパースも全動画で同一時刻が重複するためキャッシュする
+  const dateCache = new Map();
+  const toDate = ts => {
+    let d = dateCache.get(ts);
+    if (d === undefined) { d = new Date(ts); dateCache.set(ts, d); }
+    return d;
+  };
 
   const videoRows = videoSheets
     .map(sh => {
@@ -191,7 +207,7 @@ function buildComparisonTable_(videoSheets, dataMap, publishDateMap, sortedTimes
 
       const allData = sortedTimestamps
         .filter(ts => dataMap[ts]?.[name] != null)
-        .map(ts => [new Date(ts), dataMap[ts][name]]);
+        .map(ts => [toDate(ts), dataMap[ts][name]]);
 
       const lastVal          = allData.length > 0 ? allData[0][1] : 0;
       const daysSincePublish = Math.floor((nowMs - pubDate.getTime()) / MS_PER_DAY);
