@@ -2,10 +2,14 @@
 // エントリーポイント
 // ==========================================
 
-// GAS の実行上限（6分）に収めるための時間予算（ms）。main() 開始からの経過時間で判定する。
-const MAIN_RECORD_BUDGET_MS   = 210 * 1000; // 動画の記録ループ：これを超えたら残りは次回に持ち越す
-const MAIN_OPTIONAL_BUDGET_MS = 240 * 1000; // 順位更新・比較グラフのフォールバック：これ以降は着手しない
-const MAIN_TABLE_BUDGET_MS    = 270 * 1000; // 比較テーブル更新：これ以降は着手しない
+// GAS の実行上限（6分=360秒）に収めるための時間予算（ms）。main() 開始からの経過時間で判定する。
+// 付随処理は「着手するか」しか制御できず所要時間は読めないため、着手条件を早めに置き、
+// 各段階が最悪でも 60〜90 秒程度で終わる前提で余白を残している。
+const MAIN_RECORD_BUDGET_MS   = 150 * 1000; // 動画の記録ループ：これを超えたら残りは次回に持ち越す
+const MAIN_RANK_BUDGET_MS     = 170 * 1000; // 順位更新：これ以降は着手しない
+const MAIN_TABLE_BUDGET_MS    = 200 * 1000; // 比較テーブル更新：これ以降は着手しない
+const MAIN_CHART_BUDGET_MS    = 100 * 1000; // 比較グラフのフォールバック（最重量）：これ以降は着手しない
+const MAIN_SORT_BUDGET_MS     = 260 * 1000; // シート並べ替え：これ以降は着手しない
 const MAIN_RESUME_KEY         = 'main_resume_video_id'; // 持ち越した先頭の動画 ID
 
 /**
@@ -24,12 +28,16 @@ function main() {
 
   const startedAt = Date.now();
   const props     = PropertiesService.getScriptProperties();
+  const elapsed   = () => Date.now() - startedAt;
+  const stage     = name => console.log(`[経過 ${Math.round(elapsed() / 1000)} 秒] ${name}`);
 
   const videoIds      = collectVideoIds_();
   const watchOnlySet  = new Set(CONFIG.WATCH_ONLY_VIDEO_IDS);
   console.log(`対象: ${videoIds.length} 本`);
+  stage('動画 ID 収集完了');
 
   const videoDataMap = fetchAllVideoData_(videoIds);
+  stage('動画メタ取得完了');
 
   // 推移のみの動画のシート名は API 取得済みのタイトルから解決する
   // （時間切れで未処理になった動画も比較シートから除外するため）
@@ -51,7 +59,7 @@ function main() {
 
   let deferredId = null;
   for (let index = 0; index < order.length; index++) {
-    if (Date.now() - startedAt > MAIN_RECORD_BUDGET_MS) {
+    if (elapsed() > MAIN_RECORD_BUDGET_MS) {
       deferredId = order[index];
       console.warn(`時間予算超過のため残り ${order.length - index} 本を次回に持ち越します（再開: ${deferredId}）`);
       break;
@@ -61,36 +69,49 @@ function main() {
   if (deferredId) props.setProperty(MAIN_RESUME_KEY, deferredId);
   else            props.deleteProperty(MAIN_RESUME_KEY);
   SpreadsheetApp.flush();
+  stage(`記録ループ完了（持ち越し: ${deferredId ?? 'なし'}）`);
 
   // 記録が済んだ時点で取得時刻を残す（以降は付随処理）
   setSetting_(ss, 'last_fetched_at', new Date().toISOString());
 
   // 12時間ごとに順位を更新する（記録を優先するため動画ループの後に実行。時間が足りなければ次回）
-  if (Date.now() - startedAt < MAIN_OPTIONAL_BUDGET_MS && shouldUpdateRank_()) {
-    updateChannelRanks_(ss, now);
+  if (elapsed() < MAIN_RANK_BUDGET_MS) {
+    if (shouldUpdateRank_()) {
+      updateChannelRanks_(ss, now);
+      stage('順位更新完了');
+    }
+  } else {
+    console.warn(`[経過 ${Math.round(elapsed() / 1000)} 秒] 時間予算超過のため順位更新をスキップします。`);
   }
 
   // 比較シートのテーブルを更新（チャートは updateAllCharts() で別途更新）
-  if (Date.now() - startedAt < MAIN_TABLE_BUDGET_MS) {
+  if (elapsed() < MAIN_TABLE_BUDGET_MS) {
     updateComparisonTableOnly_(ss, excludeSheets);
+    stage('比較テーブル更新完了');
   } else {
-    console.warn('時間予算超過のため比較シートのテーブル更新をスキップします。');
+    console.warn(`[経過 ${Math.round(elapsed() / 1000)} 秒] 時間予算超過のため比較シートのテーブル更新をスキップします。`);
   }
 
   // updateAllCharts() トリガーが無効化された場合のフォールバック（24時間ごと）
   // 比較グラフのヘルパーシートとチャートを再構築して陳腐化を防ぐ。
-  // 重い処理のため、時間に余裕がある場合のみ実行し、試行時刻を先に記録して
-  // 失敗しても毎時リトライしない（24時間に1回まで）。
-  if (Date.now() - startedAt < MAIN_OPTIONAL_BUDGET_MS && shouldUpdateComparisonChart_()) {
+  // 重い処理のため、持ち越しがなく、かつ比較テーブル更新後も MAIN_CHART_BUDGET_MS 未満の
+  // 場合のみ実行する。試行時刻を先に記録して失敗しても毎時リトライしない（24時間に1回まで）。
+  if (!deferredId && elapsed() < MAIN_CHART_BUDGET_MS && shouldUpdateComparisonChart_()) {
     props.setProperty('last_comparison_fallback_attempt', String(Date.now()));
-    console.log('比較グラフのフォールバック更新を開始します...');
+    stage('比較グラフのフォールバック更新を開始します');
     updateComparisonSheet_(ss, excludeSheets);
-    console.log('比較グラフのフォールバック更新完了。');
+    stage('比較グラフのフォールバック更新完了');
   }
 
-  // シート並び順は変更があるときだけ動かす（updateAllCharts() でも実行される）
-  sortVideoSheetsByPublishDate_(ss);
-  console.log(`データ更新完了。(${Math.round((Date.now() - startedAt) / 1000)} 秒)`);
+  // シート並び順は変更があるときだけ動かす（updateAllCharts() でも実行される）。
+  // 予算超過時はスキップ（updateAllCharts() でも実行されるため次回以降に回して問題ない）
+  if (elapsed() < MAIN_SORT_BUDGET_MS) {
+    sortVideoSheetsByPublishDate_(ss);
+    stage('シート並べ替え完了');
+  } else {
+    console.warn(`[経過 ${Math.round(elapsed() / 1000)} 秒] 時間予算超過のためシート並べ替えをスキップします。`);
+  }
+  console.log(`データ更新完了。(${Math.round(elapsed() / 1000)} 秒)`);
 }
 
 /**
